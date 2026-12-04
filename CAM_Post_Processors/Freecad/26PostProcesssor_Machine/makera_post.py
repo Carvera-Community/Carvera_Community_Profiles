@@ -220,7 +220,7 @@ class Makera(PostProcessor):
                 "scope": SCOPE_MACHINE,
                 "type": "choice",
                 "label": translate("CAM", "Header Style"),
-                "default": "Studio",
+                "default": "Community",
                 "choices": ["Studio", "Community"],
                 "help": translate(
                     "CAM",
