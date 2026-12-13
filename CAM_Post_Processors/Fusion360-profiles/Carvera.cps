@@ -226,7 +226,7 @@ properties = {
   },
   issueColletChangeOnShankSizeChange: {
     title      : "Community Firmware Collet Changes",
-    description: "Community Firmware: Add info about the collet to use to tool change commands. (e.g. M6 T1 K1, where \"K1\" is the collet change parameter)",
+    description: "Community Firmware: Add info about the collet to use to tool change commands. (e.g. M6 T1 K3.175, where \"K3.175\" is the collet for a 3.175 mm shank)",
     group      : "1. Preferences",
     type       : "boolean",
     value      : false,
@@ -328,7 +328,7 @@ function formatComment(text) {
   return "(" + String(text).replace(/[()]/g, "") + ")";
 }
 
-/** Standard collet diameters in mm (order: 6.35 before 6 to match correctly). Map to K1-K6; do not change the K numbering. */
+/** Common shaft diameters in mm, used only to pick the clamped shaft section (order: 6.35 before 6 to match correctly). */
 var STANDARD_SHAFT_DIAMETERS_MM = [3, 3.175, 4, 6.35, 6, 8];
 var STANDARD_SHAFT_TOLERANCE_MM = 0.01;
 
@@ -374,21 +374,13 @@ function getShaftDiameter(tool) {
 }
 
 /**
-  Returns the K1-K6 collet parameter for tool change when shank diameter changed.
-  DO NOT CHANGE THIS NUMBERING, it matches the firmware: K1=3mm, K2=3.175mm, K3=4mm, K4=6mm, K5=6.35mm, K6=8mm.
-  diameterMm in mm. Returns "" if no match.
+  Returns the K collet parameter for tool change: K<diameter in mm>, i.e. the collet for exactly that diameter
+  (e.g. K3.175, K6, K8). diameterMm in mm. Returns "" if the diameter is invalid or <= 0.
 */
 function getShankSizeSuffix(diameterMm) {
   var d = Number(diameterMm);
-  if (isNaN(d)) return "";
-  var tol = STANDARD_SHAFT_TOLERANCE_MM;
-  if (Math.abs(d - 3) <= tol) return "K1";
-  if (Math.abs(d - 3.175) <= tol) return "K2";
-  if (Math.abs(d - 4) <= tol) return "K3";
-  if (Math.abs(d - 6.35) <= tol) return "K5";
-  if (Math.abs(d - 6) <= tol) return "K4";
-  if (Math.abs(d - 8) <= tol) return "K6";
-  return "";
+  if (isNaN(d) || d <= 0) return "";
+  return "K" + String(Math.round(d * 1000) / 1000);
 }
 
 /**
@@ -1462,7 +1454,7 @@ function onSection() {
 
     setCoolant(COOLANT_OFF);
 
-    // Shank diameter change: add the collet K1-K6 to M6 when shaft diameter changed (K1=3mm, K2=3.175mm, K3=4mm, K4=6mm, K5=6.35mm, K6=8mm; do not change numbering)
+    // Shank diameter change: add the collet K<diameter in mm> to M6 when shaft diameter changed (e.g. K3.175)
     // Use shaft segments (Tool tab) to match standard diameter; fallback to tool.shaftDiameter
     var shaftDiameterMm = getToolShaftDiameterMm(tool);
     var prevShaftMm = !isFirstSection() ? getToolShaftDiameterMm(getPreviousSection().getTool()) : 0;
