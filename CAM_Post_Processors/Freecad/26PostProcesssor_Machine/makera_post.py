@@ -417,7 +417,10 @@ class Makera(PostProcessor):
             return
         if isinstance(value, float):
             if precision is not None:
-                text = format(value, "." + str(precision) + "f").rstrip("0").rstrip(".")
+                text = format(value, "." + str(precision) + "f")
+                # At zero precision the trailing zeros are part of the integer.
+                if "." in text:
+                    text = text.rstrip("0").rstrip(".")
             else:
                 text = format(value, ".6g")
             if text == "-0":
