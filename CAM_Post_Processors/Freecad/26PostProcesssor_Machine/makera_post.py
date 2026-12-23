@@ -343,7 +343,8 @@ class Makera(PostProcessor):
     def _build_header(self, postables):
         gcodeheader = super()._build_header(postables)
         self.tool_controllers = []
-        if self.values["OUTPUT_HEADER"] and self.values.get("LIST_TOOLS_IN_HEADER", True):
+        if (self.values["OUTPUT_HEADER"] and self.values.get("LIST_TOOLS_IN_HEADER", True)
+                and not self._use_makera_header()):
             self.tool_controllers = self._collect_tool_controllers(postables)
 
         return gcodeheader
@@ -861,6 +862,8 @@ class Makera(PostProcessor):
         """Build ;@MKR|RECORD|k=v|... where fields is a list of (key, value)."""
         parts = ["@MKR|" + record]
         for key, value in fields or []:
+            if isinstance(value, str):
+                value = " ".join(value.splitlines())
             self._append_fc_field(parts, key, value, precision)
         return ";" + "|".join(parts)
 
@@ -914,76 +917,95 @@ class Makera(PostProcessor):
             seconds = seconds * 60 + value
         return seconds
 
-    def _mkr_operations(self):
-        """Active operations that have a tool controller, in posting order."""
-        result = []
-        for op in self._operations or []:
-            tc = getattr(op, "ToolController", None)
-            if tc is None or not hasattr(tc, "ToolNumber"):
-                continue
-            if getattr(op, "Active", True) is False:
-                continue
-            result.append((op, tc))
-        return result
+    @staticmethod
+    def _mkr_controller(candidate):
+        """Unwrap a FreeCAD Postable without modifying the source document."""
+        if getattr(candidate, "item_type", None) == "tool_controller":
+            number = (getattr(candidate, "data", None) or {}).get("tool_number")
+            candidate = getattr(candidate, "source", None)
+            if (candidate is not None and number is not None
+                    and int(number) != int(candidate.ToolNumber)):
+                raise ValueError("Makera: tool controller number differs from its source")
+        return candidate if getattr(candidate, "ToolNumber", None) is not None else None
 
-    def _mkr_postable_operations(self, postables):
-        """(operation, tool controller) pairs in the order they will be posted.
+    def _mkr_plan(self, section):
+        """Resolve the order, marker positions and tools once per output file."""
+        plan = []
+        active = None
+        pending = None
+        for position, item in enumerate(section):
+            if item.item_type == "tool_controller":
+                # A fixture or rotation can separate the controller from the cut.
+                tc = self._mkr_controller(item)
+                number = (getattr(item, "data", None) or {}).get("tool_number")
+                if number is None:
+                    number = getattr(tc, "ToolNumber", None)
+                if number is None:
+                    raise ValueError("Makera: missing tool controller number")
+                active, pending = int(number), position
+                continue
+            if item.item_type != "operation":
+                continue
+            path = getattr(item, "path", None)
+            if path is not None and not path.Commands:
+                continue
 
-        Used for both the TOOLPATH header records and the per-operation
-        TOOLPATH_START markers so the numbering always agrees.
-        """
-        result = []
-        for _section_name, sublist in postables:
-            for item in sublist:
-                if item.item_type != "operation":
-                    continue
-                op = item.source
-                tc = getattr(op, "ToolController", None)
-                if tc is None or not hasattr(tc, "ToolNumber"):
-                    continue
-                result.append((op, tc))
-        return result
+            # PostList._wrap_op resolves inherited controllers, including dressups.
+            # Older postables may only expose the original operation's controller.
+            source = item.source
+            data = getattr(item, "data", None) or {}
+            tc = (self._mkr_controller(data.get("tool_controller"))
+                  or self._mkr_controller(getattr(item, "ToolController", None))
+                  or self._mkr_controller(getattr(source, "ToolController", None)))
+            label = getattr(item, "label", None) or getattr(source, "Label", "Operation")
+            if tc is None:
+                FreeCAD.Console.PrintWarning(
+                    "Makera: no tool controller for %s, skipping Studio metadata.\n" % label
+                )
+                pending = None
+                continue
+
+            # A split file can begin with an operation that reuses a tool. After
+            # that entry, only a controller item can change the active number.
+            number = int(tc.ToolNumber)
+            if active is not None and active != number:
+                raise ValueError(
+                    "Makera: %s uses T%d while T%d is active in the post list"
+                    % (label, number, active)
+                )
+            start = pending if pending is not None else position
+            plan.append((start, item, tc))
+            active, pending = number, None
+        return plan
 
     def _mkr_toolpath_start_text(self, number, tool_controller):
         """Two comment lines opening an operation: marker + "T<n>-<tool name>"."""
         data = self._collect_tool_data(tool_controller)
         tool_number = data["number"]
         name = data.get("name") or getattr(tool_controller, "Label", "") or ""
-        name = str(name).replace("|", "/").strip()
+        name = " ".join(str(name).replace("|", "/").splitlines()).strip()
         return (
             ";@MKR|TOOLPATH_START|toolpath_number=%d\n" % number
             + "; T%d-%s\n" % (tool_number, name)
         )
 
-    def _mkr_insert_toolpath_markers(self, postables):
-        """Insert the TOOLPATH_START marker at the top of every operation.
+    def _mkr_insert_toolpath_markers(self, section, plan):
+        """Interleave comments without changing any existing postable."""
+        markers = {
+            start: self._make_postable(
+                "Post: makera toolpath start", self._mkr_toolpath_start_text(index, tc)
+            )
+            for index, (start, _item, tc) in enumerate(plan, 1)
+        }
+        expanded = []
+        for position, item in enumerate(section):
+            if position in markers:
+                expanded.append(markers[position])
+            expanded.append(item)
+        section[:] = expanded
 
-        When the operation is preceded by its tool change, the marker goes in
-        front of the tool change so it opens the whole operation.
-        """
-        number = 0
-        for _section_name, sublist in postables:
-            new_sublist = []
-            for item in sublist:
-                if item.item_type == "operation":
-                    tc = getattr(item.source, "ToolController", None)
-                    if tc is not None and hasattr(tc, "ToolNumber"):
-                        number += 1
-                        marker = self._make_postable(
-                            "Post: makera toolpath start", self._mkr_toolpath_start_text(number, tc)
-                        )
-                        at = len(new_sublist)
-                        if new_sublist and new_sublist[-1].item_type == "tool_controller":
-                            at -= 1
-                        new_sublist.insert(at, marker)
-                new_sublist.append(item)
-            sublist[:] = new_sublist
-
-    def _format_makera_header_lines(self, operations=None):
-        """Build the full ;@MKR|BEGIN ... ;@MKR|END block as a list of lines.
-
-        operations: [(op, tool controller)] in posting order; defaults to the job's operations.
-        """
+    def _format_makera_header_lines(self, plan):
+        """Build the Studio header from the same section plan as the start markers."""
         lines = [";@MKR|BEGIN"]
         lines.append(self._mkr_line("SCHEMA", [("v", self.MKR_SCHEMA_VERSION)]))
         lines.append(
@@ -1052,7 +1074,12 @@ class Makera(PostProcessor):
             )
         )
 
-        for tool_controller in getattr(self, "tool_controllers", None) or []:
+        tools = {}
+        if self.values.get("LIST_TOOLS_IN_HEADER", True):
+            for _start, _item, tc in plan:
+                tools.setdefault(int(tc.ToolNumber), tc)
+        for number in sorted(tools):
+            tool_controller = tools[number]
             try:
                 lines.append(self._mkr_tool_line(tool_controller))
             except Exception as exc:
@@ -1060,14 +1087,14 @@ class Makera(PostProcessor):
                     "Failed to dump tool T%s: %s\n" % (getattr(tool_controller, "ToolNumber", "?"), exc)
                 )
 
-        if operations is None:
-            operations = self._mkr_operations()
-        times = [self._parse_cycle_time(getattr(op, "CycleTime", None)) for op, _ in operations]
+        times = [self._parse_cycle_time(getattr(item.source, "CycleTime", None))
+                 for _start, item, _tc in plan]
         times = [t for t in times if t is not None]
         if times:
             lines.append(self._mkr_line("TIME", [("seconds", float(sum(times)))], 2))
 
-        for index, (op, tc) in enumerate(operations, start=1):
+        for index, (_start, item, tc) in enumerate(plan, start=1):
+            label = getattr(item, "label", None) or getattr(item.source, "Label", "Operation")
             tool_number = int(tc.ToolNumber)
             lines.append(
                 self._mkr_line(
@@ -1075,7 +1102,7 @@ class Makera(PostProcessor):
                     [
                         ("number", index),
                         ("tool_number", tool_number),
-                        ("name", "[T%d]%s" % (tool_number, getattr(op, "Label", ""))),
+                        ("name", "[T%d]%s" % (tool_number, label)),
                     ],
                 )
             )
@@ -1084,8 +1111,14 @@ class Makera(PostProcessor):
         return lines
 
     def _expand_prefix(self, postables):
-        """Add prefix to each section"""
+        """Keep Studio headers, tool tables and numbering local to each file."""
+        if self.values["OUTPUT_HEADER"] and self._use_makera_header():
+            for name, section in postables:
+                self._expand_section_prefix([(name, section)])
+        else:
+            self._expand_section_prefix(postables)
 
+    def _expand_section_prefix(self, postables):
         # collect in order
         prefix = []
 
@@ -1094,19 +1127,17 @@ class Makera(PostProcessor):
         prefix.append(self._make_postable("Post: start optimizable", [], {"optimizable": False}))
 
         # OUTPUT_HEADER
-        # built first: it also collects self.tool_controllers for the Studio block
+        # The Community header uses the original tool collection path.
         gcodeheader = self._build_header(postables)
 
         # Makera Studio header: first thing in the file, above the (Machine: ...) line
         use_studio = self._use_makera_header() and self.values["OUTPUT_HEADER"]
         if use_studio:
-            try:
-                operations = self._mkr_postable_operations(postables) or None
-                for line in self._format_makera_header_lines(operations):
-                    prefix.append(self._make_postable("", line + "\n"))
-                self._mkr_insert_toolpath_markers(postables)
-            except Exception as exc:
-                FreeCAD.Console.PrintWarning("Failed to build Makera header: %s\n" % exc)
+            section = postables[0][1]
+            plan = self._mkr_plan(section)
+            for line in self._format_makera_header_lines(plan):
+                prefix.append(self._make_postable("", line + "\n"))
+            self._mkr_insert_toolpath_markers(section, plan)
 
         # SAFETYBLOCK
         # must be before any possible commands
