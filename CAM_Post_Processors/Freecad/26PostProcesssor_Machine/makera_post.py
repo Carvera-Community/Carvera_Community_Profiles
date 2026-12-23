@@ -24,6 +24,8 @@
 # ***************************************************************************
 
 
+import math
+import re
 from typing import Any, Dict, List, Optional
 
 from Path.Post.Processor import PostProcessor
@@ -49,6 +51,193 @@ else:
 Values = Dict[str, Any]
 
 POST_TYPE = "machine"
+
+
+# Estimate only the motion that the final file describes. Keep this parser
+# independent of the live CAM document and the post's machine state.
+_TIME_WORD = re.compile(r"([A-Z])\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))")
+_TIME_PLANES = {17: "XYZ", 18: "ZXY", 19: "YZX"}
+_TIME_MOTION = frozenset("XYZIJKR")
+
+
+def _time_block(line):
+    """Read numeric G-code words. A semicolon inside parentheses is text."""
+    if "(" in line:
+        line = re.sub(r"\([^()]*\)", " ", line)
+    line = line.partition(";")[0].strip().upper()
+    if not line or line == "%":
+        return [], {}
+    if _TIME_WORD.sub("", line).strip():
+        raise ValueError("unrecognized instruction")
+    codes, params = [], {}
+    for key, raw in _TIME_WORD.findall(line):
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError("non-finite parameter")
+        if key == "G":
+            codes.append(value)
+        elif key == "M":
+            # Spindle, tool change, coolant and Makera accessories.
+            if value not in (2, 3, 4, 5, 6, 7, 8, 9, 30, 331, 331.1, 331.2, 331.4,
+                             332.4, 851, 852):
+                raise ValueError("unsupported M command")
+            if value in (2, 30):
+                params["M"] = value
+        elif key in "XYZIJKRFP":
+            if key in params:
+                raise ValueError("repeated parameter")
+            params[key] = value
+        elif key not in "NST":
+            raise ValueError("unsupported axis or parameter")
+    return codes, params
+
+
+def _time_arc(pos, delta, words, plane, clockwise, absolute_center, unit):
+    """Length of a circular or helical move in the selected right-handed plane."""
+    u, v, w = _TIME_PLANES[plane]
+    dx, dy = delta[u], delta[v]
+    if "R" in words:
+        radius = abs(words["R"]) * unit
+        chord = math.hypot(dx, dy)
+        if (not radius or not chord or chord > 2 * radius + 0.005
+                or words.keys() & set("IJK")):
+            raise ValueError("ambiguous radius arc")
+        sweep = 2 * math.asin(min(1.0, chord / (2 * radius)))
+        if words["R"] < 0:
+            sweep = math.tau - sweep
+    else:
+        def offset(axis):
+            key = "IJK"["XYZ".index(axis)]
+            if absolute_center and (key not in words or pos[axis] is None):
+                raise ValueError("unknown absolute arc center")
+            return words.get(key, 0.0) * unit - (pos[axis] if absolute_center else 0.0)
+
+        a, b = offset(u), offset(v)
+        radius = math.hypot(a, b)
+        # Allow for rounding of emitted coordinates and center offsets.
+        if not radius or abs(math.hypot(dx - a, dy - b) - radius) > max(0.01, radius * 0.001):
+            raise ValueError("inconsistent arc center")
+        if dx == dy == 0:
+            sweep = math.tau
+        else:
+            angle = math.atan2(dy - b, dx - a) - math.atan2(-b, -a)
+            sweep = (-angle if clockwise else angle) % math.tau
+    turns = words.get("P", 1.0)
+    if turns < 1 or not turns.is_integer():
+        raise ValueError("invalid arc turn count")
+    return math.hypot(radius * (sweep + (turns - 1) * math.tau), delta[w])
+
+
+def _studio_seconds(lines, rapid, unit):
+    """Estimate one file in seconds. Unsupported motion invalidates the estimate."""
+    pos = dict.fromkeys("XYZ")
+    move = feed = fixture = None
+    plane, absolute, absolute_center = 17, True, False
+    seconds = 0.0
+    for line in lines:
+        codes, words = _time_block(line)
+        if not codes and not words:
+            continue
+        if 4 in codes:
+            # Community firmware uses G4 P in seconds, including in inch mode.
+            if codes != [4] or set(words) != {"P"} or words["P"] < 0:
+                raise ValueError("unknown dwell")
+            seconds += words["P"]
+            continue
+        if sum(g in (0, 1, 2, 3) for g in codes) > 1:
+            raise ValueError("multiple motions per block")
+        for g in codes:
+            if g in (0, 1, 2, 3):
+                move = g
+            elif g in _TIME_PLANES:
+                plane = g
+            elif g in (20, 21):
+                unit = 25.4 if g == 20 else 1.0
+            elif g in (90, 91):
+                absolute = g == 90
+            elif g in (90.1, 91.1):
+                absolute_center = g == 90.1
+            elif g in (54, 55, 56, 57, 58, 59, 59.1, 59.2, 59.3):
+                if fixture != g:
+                    pos = dict.fromkeys("XYZ")
+                fixture = g
+            elif g == 28 and _TIME_MOTION.isdisjoint(words):
+                # The clearance position and travel to it are machine-specific.
+                pos = dict.fromkeys("XYZ")
+            elif g == 80:
+                move = None
+            elif g not in (40, 49, 94, 98, 99):
+                raise ValueError("unsupported G command")
+
+        motion = not _TIME_MOTION.isdisjoint(words)
+        # A G0 feed applies only to that block. It never sets the cutting feed.
+        speed = rapid if move == 0 else feed
+        if "F" in words:
+            speed = words["F"] * unit
+            if move != 0 or (not motion and 0 not in codes):
+                feed = speed
+        if motion:
+            if move is None or speed is None or speed <= 0 or not math.isfinite(speed):
+                raise ValueError("unknown motion or speed")
+            delta = dict.fromkeys("XYZ", 0.0)
+            end = pos.copy()
+            for axis in "XYZ":
+                if axis not in words:
+                    continue
+                value = words[axis] * unit
+                if absolute:
+                    end[axis] = value
+                    if pos[axis] is not None:
+                        delta[axis] = value - pos[axis]
+                    elif move != 0:
+                        raise ValueError("unknown feed start")
+                else:
+                    delta[axis] = value
+                    if pos[axis] is not None:
+                        end[axis] += value
+            if move in (2, 3):
+                length = _time_arc(pos, delta, words, plane, move == 2, absolute_center, unit)
+            elif words.keys() & set("IJKRP"):
+                raise ValueError("unexpected linear move parameter")
+            else:
+                length = math.hypot(*delta.values())
+            seconds += 60.0 * length / speed
+            pos = end
+        if "M" in words:
+            break
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("no measurable duration")
+    # Avoid adding a whole second for floating-point noise at a boundary.
+    return max(1, math.ceil(round(seconds, 9)))
+
+
+def _studio_time(program, rapid):
+    """Replace only the TIME comment. On failure retain the original CAM estimate."""
+    if not program or ";@MKR|BEGIN" not in program:
+        return program
+    lines = program.splitlines(keepends=True)
+    begin = next((i for i, s in enumerate(lines) if s.strip() == ";@MKR|BEGIN"), None)
+    if begin is None:
+        return program
+    end = next((i for i in range(begin + 1, len(lines))
+                if lines[i].strip() == ";@MKR|END"), None)
+    if end is None:
+        return program
+    header = lines[begin:end]
+    unit = 25.4 if any(s.strip() == ";@MKR|UNIT|value=inch" for s in header) else 1.0
+    try:
+        seconds = _studio_seconds(lines[end + 1:], rapid, unit)
+    except (ValueError, ArithmeticError) as exc:
+        FreeCAD.Console.PrintWarning("Makera: keeping original Studio timing (%s).\n" % exc)
+        return program
+    header = [s for s in header if not s.lstrip().startswith(";@MKR|TIME|")]
+    at = next((i for i, s in enumerate(header)
+               if s.lstrip().startswith(";@MKR|TOOLPATH|")), len(header))
+    eol = lines[begin][len(lines[begin].rstrip("\r\n")):]
+    header.insert(at, ";@MKR|TIME|seconds=%d%s" % (seconds, eol))
+    lines[begin:end] = header
+    return "".join(lines)
+
 
 class Makera(PostProcessor):
     """
@@ -278,6 +467,21 @@ class Makera(PostProcessor):
                 "max": 100000.0,
                 "decimals": 0,
                 "help": translate("CAM", "Value of the ;@MKR|MAXFEEDRATE line."),
+            },
+            {
+                "name": "makera_time_rapid",
+                "scope": SCOPE_MACHINE,
+                "type": "float",
+                "label": translate("CAM", "Studio time estimate – rapid speed (mm/min)"),
+                "default": 0.0,
+                "min": 0.0,
+                "max": 100000.0,
+                "decimals": 0,
+                "help": translate(
+                    "CAM", "G0 speed without an explicit F, for time estimates only. "
+                    "Zero selects 1200 for Z1, 2000 for Z1 Pro and 3000 otherwise. "
+                    "Set this to the actual rapid speed if your machine differs."
+                ),
             },
         ]
 
@@ -1159,6 +1363,38 @@ class Makera(PostProcessor):
         for _, section in postables:
             if prefix:
                 section[:0] = prefix  # prepend
+
+    def _time_rapid_rate(self):
+        """G0 estimate in mm/min. The Studio MAXFEEDRATE field is independent."""
+        configured = float(self._makera_prop("makera_time_rapid", 0.0))
+        if configured != 0:
+            return configured
+        # Community default_seek_rate is 3000. Use the lower published travel
+        # speeds on the Z1 family. A positive override takes precedence.
+        machine = getattr(self, "_machine", None)
+        model = str(self._makera_prop("makera_machine_id", "")).strip().upper()
+        if model in ("C1", "CA1"):
+            return 3000.0
+        names = "|".join((model, str(getattr(machine, "name", "")),
+                          str(self._makera_prop("makera_machine_name", ""))))
+        if re.search(r"(?<![A-Z0-9])Z1[ _-]*PRO(?![A-Z0-9])", names, re.I):
+            return 2000.0
+        if re.search(r"(?<![A-Z0-9])Z1(?![A-Z0-9])", names, re.I):
+            return 1200.0
+        return 3000.0
+
+    def _convert_job_sections(self, postables):
+        """Estimate after expansion and formatting, before local or remote output."""
+        sections = super()._convert_job_sections(postables)
+        if not sections or not self.values["OUTPUT_HEADER"] or not self._use_makera_header():
+            return sections
+        try:
+            rapid = self._time_rapid_rate()
+        except (ValueError, TypeError, ArithmeticError):
+            return sections
+        if not math.isfinite(rapid) or rapid <= 0:
+            return sections
+        return [(name, _studio_time(program, rapid)) for name, program in sections]
 
     def convert_command_to_gcode(self, command: Path.Command):
         props = self._machine.postprocessor_properties
